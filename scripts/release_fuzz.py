@@ -341,7 +341,7 @@ def execute(command: list[str], cwd: Path, output: Path, timeout: int, isolated:
     start = time.monotonic()
     with output.open("wb") as log:
         # The default-branch manifest supplies reviewed argv; campaigns add network isolation.
-        process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # nosec B603
+        process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # nosec B603  # NOSONAR - reviewed literal argv, shell=False
         try:
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -365,6 +365,18 @@ def retain_go_diagnostics(root: Path, cwd: Path, target_dir: Path, go_version_fi
     return retain_corpus(Path(cache) / "fuzz", target_dir / "go-generated-corpus")
 
 
+def _literal_argv(target: dict) -> list[str]:
+    """Accept only a non-empty literal argv vector, never a shell string."""
+    command = target["command"]
+    if (
+        not isinstance(command, list)
+        or not command
+        or not all(isinstance(part, str) and part for part in command)
+    ):
+        raise ValueError("Fuzz target command must be a non-empty literal argv list")
+    return list(command)
+
+
 def run_target(root: Path, output: Path, target: dict, *, go_version_file: str | None = None) -> dict:
     name, seconds = target["name"], target["seconds"]
     target_dir = output / name
@@ -376,7 +388,7 @@ def run_target(root: Path, output: Path, target: dict, *, go_version_file: str |
             raise ValueError("Committed fuzz corpus exceeds the bounded input budget")
     else:
         corpus.mkdir()
-    command = list(target["command"])
+    command = _literal_argv(target)
     if target["engine"] == "go":
         command += [f"-fuzztime={seconds}s", "-fuzzminimizetime=10s", "-parallel=2", f"-timeout={seconds + 60}s"]
     else:

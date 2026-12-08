@@ -37,4 +37,5 @@ def test_ci_requirements_use_locked_versions_and_hashes(filename: str) -> None:
         artifacts = package.get("wheels", []) + ([package["sdist"]] if "sdist" in package else [])
         expected = {artifact["hash"] for artifact in artifacts}
         actual = set(re.findall(r"--hash=(sha256:[0-9a-f]{64})", block))
-        assert actual and actual == expected, f"CI hashes differ for {name}=={version}"
+        assert actual, f"CI hashes are missing for {name}=={version}"
+        assert actual == expected, f"CI hashes differ for {name}=={version}"
