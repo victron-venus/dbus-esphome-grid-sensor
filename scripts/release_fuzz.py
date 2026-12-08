@@ -341,7 +341,7 @@ def execute(command: list[str], cwd: Path, output: Path, timeout: int, isolated:
     start = time.monotonic()
     with output.open("wb") as log:
         # The default-branch manifest supplies reviewed argv; campaigns add network isolation.
-        process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # nosec B603
+        process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # nosec B603  # NOSONAR - reviewed literal argv, shell=False
         try:
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
