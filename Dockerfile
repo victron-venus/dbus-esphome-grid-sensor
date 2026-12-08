@@ -29,7 +29,8 @@ RUN mkdir /opt/velib_python \
 
 FROM apt-base
 # Use Ubuntu's Python 3.12 interpreter with its matching native GI and D-Bus bindings.
-RUN --mount=type=bind,from=apt-ca,source=/cacert.pem,target=/tmp/apt-bootstrap-ca.pem install-container-deps gir1.2-glib-2.0 python3 python3-dbus python3-gi \
+RUN --mount=type=bind,from=apt-ca,source=/cacert.pem,target=/tmp/apt-bootstrap-ca.pem \
+    install-container-deps gir1.2-glib-2.0 python3 python3-dbus python3-gi \
     && groupadd -r appuser && useradd -r -g appuser appuser
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /opt/velib_python /opt/velib_python
