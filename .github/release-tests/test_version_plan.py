@@ -1372,6 +1372,16 @@ class EvidenceOutputTest(unittest.TestCase):
                 )
         self.assertEqual(list(self.root.glob(".release-output-*")), [])
 
+    def test_plan_outside_checkout_is_rejected_before_reading(self):
+        plan = self.parent / "outside-plan.json"
+        plan.write_text(json.dumps(self.plan))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as error:
+            status = version.main(
+                ["sync", "--root", str(self.root), "--plan", str(plan), "--check"]
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("Plan path must stay inside the checkout", error.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
