@@ -10,7 +10,11 @@
     "Dockerfile",
     "docker-compose.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    ".python-version",
+    "uv.lock",
+    ".github/requirements-release-build.txt",
+    ".github/requirements-runtime.txt"
   ],
   "wheel": true
 }
