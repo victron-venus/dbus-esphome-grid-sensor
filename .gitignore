@@ -24,3 +24,17 @@ bandit-results.json
 .release-plan.json
 .release-inputs.json
 release-assets/
+
+# Local firmware credentials and generated binaries
+esphome/secrets.yaml
+esphome/.esphome/
+esphome/build/
+
+# Isolated RC fuzz runtime and local diagnostic inputs
+.fuzz-venv/
+crash-*
+timeout-*
+oom-*
+A*S.md
+
+AGENTS.md

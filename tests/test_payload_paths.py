@@ -81,10 +81,58 @@ import dbus_grid_service as svc  # noqa: E402
 # --- GridData assertions -----------------------------------------------------
 
 
+def test_dbus_write_failure_logs_traceback_without_escaping(dgs, monkeypatch, caplog):
+    """A rejected D-Bus write retains its cause and the service keeps running."""
+    error = RuntimeError("D-Bus write rejected")
+
+    def reject_write(self, path, value):
+        raise error
+
+    monkeypatch.setattr(_StubVeDbusService, "__setitem__", reject_write)
+    dgs._push_to_dbus()
+    record = caplog.records[-1]
+    assert record.getMessage() == "Failed to update D-Bus: D-Bus write rejected"
+    assert record.exc_info is not None
+    assert record.exc_info[1] is error
+
+
+def test_mqtt_decode_failure_logs_traceback_without_escaping(dgs, caplog):
+    """Invalid transport bytes retain the decode failure for diagnosis."""
+    handler = svc.MQTTHandler(dgs)
+    message = svc.mqtt.MQTTMessage(topic=b"grid-sensor/power")
+    message.payload = b"\xff"
+    handler._on_message(handler.client, None, message)
+    record = caplog.records[-1]
+    assert record.getMessage().startswith("Error processing MQTT message:")
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], UnicodeDecodeError)
+
+
+def test_mqtt_connect_failure_keeps_false_result_and_traceback(dgs, monkeypatch, caplog):
+    """The retry caller still receives False and a connection traceback is logged."""
+    handler = svc.MQTTHandler(dgs)
+    error = OSError("broker unavailable")
+    loop_calls = []
+
+    def reject_connect(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(handler.client, "connect_async", reject_connect)
+    monkeypatch.setattr(handler.client, "loop_start", lambda: loop_calls.append(True))
+    assert handler.connect() is False
+    assert loop_calls == []
+    record = caplog.records[-1]
+    assert record.getMessage() == "MQTT connect error: broker unavailable"
+    assert record.exc_info is not None
+    assert record.exc_info[1] is error
+
+
 def test_griddata_defaults():
     g = svc.GridData()
     assert g.power == 0.0
-    assert g.voltage == 230.0
+    assert g.voltage is None
+    assert g.current is None
+    assert g.frequency is None
     assert g.connected is False
     assert g.status == 0
 
@@ -231,7 +279,7 @@ class _StubProperties:
 
 
 def _mqtt_message(topic: str, payload: dict[str, Any]):
-    msg = types.SimpleNamespace(topic=topic, payload=json.dumps(payload).encode())
+    msg = types.SimpleNamespace(topic=topic, payload=json.dumps(payload).encode(), retain=False)
     return msg
 
 
@@ -363,6 +411,58 @@ def test_mqtt_defers_dbus_writes_until_glib_callback(dgs, monkeypatch):
     assert dgs.dbus_service.paths["/Ac/Power"] == 42.0
 
 
+@pytest.mark.parametrize("delay", [30.001, 300.0])
+def test_delayed_mqtt_power_cannot_reconnect_stale_meter(dgs, monkeypatch, delay):
+    now = [100.0]
+    pending = []
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        svc.GLib, "idle_add", lambda callback, *args: pending.append((callback, args))
+    )
+    dgs.update_from_mqtt("grid-sensor/power", 10.0)
+    handler = svc.MQTTHandler(dgs)
+    handler._on_message(None, None, _mqtt_message("grid-sensor/power", 42.0))
+
+    # The main loop may be delayed, even though MQTT already received the sample.
+    now[0] += delay
+    dgs.check_connection_timeout()
+    callback, args = pending.pop()
+    assert callback(*args) is False
+    assert dgs.dbus_service.paths["/Connected"] == 0
+    assert dgs.dbus_service.paths["/Ac/Power"] is None
+    assert dgs.dbus_service.paths["/Status"] == 2
+
+    # A new sample still restores normal publication.
+    handler._on_message(None, None, _mqtt_message("grid-sensor/power", 43.0))
+    callback, args = pending.pop()
+    assert callback(*args) is False
+    assert dgs.dbus_service.paths["/Connected"] == 1
+    assert dgs.dbus_service.paths["/Ac/Power"] == 43.0
+
+
+def test_queued_mqtt_power_expires_from_receipt_not_delivery(dgs, monkeypatch):
+    now = [100.0]
+    pending = []
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        svc.GLib, "idle_add", lambda callback, *args: pending.append((callback, args))
+    )
+    handler = svc.MQTTHandler(dgs)
+    handler._on_message(None, None, _mqtt_message("grid-sensor/power", 42.0))
+    now[0] = 120.0
+    callback, args = pending.pop()
+    assert callback(*args) is False
+    assert dgs.dbus_service.paths["/Ac/Power"] == 42.0
+
+    now[0] = 130.0
+    dgs.check_connection_timeout()
+    assert dgs.dbus_service.paths["/Connected"] == 1
+    now[0] += 0.001
+    dgs.check_connection_timeout()
+    assert dgs.dbus_service.paths["/Connected"] == 0
+    assert dgs.dbus_service.paths["/Ac/Power"] is None
+
+
 def test_startup_registers_invalid_measurements_until_power_arrives(dgs):
     assert dgs.dbus_service.registered
     assert dgs.dbus_service.paths["/Ac/Power"] is None
@@ -426,3 +526,139 @@ def test_custom_prefix_and_plain_availability(dgs, monkeypatch):
     message.payload = b"offline"
     handler._on_message(handler.client, None, message)
     assert not dgs.data.connected
+
+
+def test_power_only_does_not_publish_unmeasured_instantaneous(dgs):
+    """ESPHOMEGRID-1: power-only must not expose GridData constructor defaults as live AC."""
+    dgs.update_from_mqtt("grid-sensor/power", {"value": 1234.5})
+    paths = dgs.dbus_service.paths
+    assert paths["/Ac/Power"] == 1234.5
+    assert paths["/Connected"] == 1
+    assert paths["/Ac/L1/Voltage"] is None
+    assert paths["/Ac/L1/Current"] is None
+    assert paths["/Ac/Frequency"] is None
+
+
+def test_stale_clears_frequency_with_other_instantaneous(dgs):
+    """ESPHOMEGRID-2: frequency is instantaneous and must clear when power goes stale."""
+    import time as _time
+
+    dgs.update_from_mqtt(
+        "grid-sensor/state",
+        {"power": 10.0, "voltage": 231.0, "current": 1.0, "frequency": 50.02},
+    )
+    assert dgs.dbus_service.paths["/Ac/Frequency"] == 50.02
+    dgs.data.last_update = _time.monotonic() - 60
+    dgs.check_connection_timeout()
+    paths = dgs.dbus_service.paths
+    assert paths["/Connected"] == 0
+    assert paths["/Ac/Power"] is None
+    assert paths["/Ac/L1/Voltage"] is None
+    assert paths["/Ac/L1/Current"] is None
+    assert paths["/Ac/Frequency"] is None
+
+
+def _deliver(handler, suffix, payload, *, retained):
+    message = svc.mqtt.MQTTMessage(topic=f"grid-sensor/{suffix}".encode())
+    message.payload = json.dumps(payload).encode()
+    message.retain = retained
+    handler._on_message(handler.client, None, message)
+    return message
+
+
+@pytest.mark.parametrize("suffix", ["power", "sensor/grid_power/state"])
+def test_retained_power_cannot_establish_first_measurement(dgs, monkeypatch, suffix):
+    monkeypatch.setattr(svc.time, "monotonic", lambda: 100.0)
+    handler = svc.MQTTHandler(dgs)
+    previous_update = dgs.data.last_update
+    _deliver(handler, suffix, 999, retained=True)
+    assert dgs.data.last_update == previous_update
+    assert dgs.dbus_service.paths["/Connected"] == 0
+    assert dgs.dbus_service.paths["/Ac/Power"] is None
+    _deliver(handler, suffix, 12, retained=False)
+    assert dgs.data.last_update == 100.0
+    assert dgs.dbus_service.paths["/Connected"] == 1
+    assert dgs.dbus_service.paths["/Ac/Power"] == 12
+
+
+@pytest.mark.parametrize("disconnect", ["availability", "broker"])
+def test_retained_replay_after_disconnect_requires_live_recovery(dgs, monkeypatch, disconnect):
+    now = [100.0]
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now[0])
+    handler = svc.MQTTHandler(dgs)
+    _deliver(handler, "power", 12, retained=False)
+    if disconnect == "availability":
+        _deliver(handler, "status", {"status": "offline"}, retained=True)
+    else:
+        handler._on_disconnect(handler.client, None, None, 0, None)
+        handler._on_connect(handler.client, None, None, 0, None)
+    now[0] = 110.0
+    _deliver(handler, "status", {"status": "online"}, retained=True)
+    _deliver(handler, "power", 999, retained=True)
+    assert dgs.data.last_update == 100.0
+    assert dgs.data.power == 12
+    assert dgs.dbus_service.paths["/Connected"] == 0
+    assert dgs.dbus_service.paths["/Ac/Power"] is None
+    _deliver(handler, "power", 14, retained=False)
+    assert dgs.data.last_update == 110.0
+    assert dgs.dbus_service.paths["/Connected"] == 1
+    assert dgs.dbus_service.paths["/Ac/Power"] == 14
+
+
+def test_retained_instantaneous_values_preserve_live_reading_and_deadline(dgs, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now[0])
+    handler = svc.MQTTHandler(dgs)
+    _deliver(
+        handler,
+        "state",
+        {"power": 12, "voltage": 120, "current": 1, "frequency": 60},
+        retained=False,
+    )
+    now[0] = 125.0
+    _deliver(
+        handler,
+        "state",
+        {
+            "power": 999,
+            "voltage": 200,
+            "current": 9,
+            "frequency": 50,
+            "energy_forward": 23,
+            "energy_reverse": 4,
+            "status": "online",
+        },
+        retained=True,
+    )
+    assert dgs.data.last_update == 100.0
+    assert (dgs.data.power, dgs.data.voltage, dgs.data.current, dgs.data.frequency) == (
+        12,
+        120,
+        1,
+        60,
+    )
+    assert dgs.dbus_service.paths["/Ac/Energy/Forward"] == 23
+    assert dgs.dbus_service.paths["/Ac/Energy/Reverse"] == 4
+    assert dgs.dbus_service.paths["/Connected"] == 1
+    now[0] = 130.001
+    dgs.check_connection_timeout()
+    assert dgs.dbus_service.paths["/Connected"] == 0
+    assert dgs.dbus_service.paths["/Ac/Power"] is None
+
+
+def test_retained_flag_is_captured_before_glib_dispatch(dgs, monkeypatch):
+    pending = []
+    monkeypatch.setattr(
+        svc.GLib, "idle_add", lambda callback, *args: pending.append((callback, args))
+    )
+    handler = svc.MQTTHandler(dgs)
+    message = _deliver(
+        handler, "state", {"power": 999, "voltage": 230, "energy_forward": 23}, retained=True
+    )
+    message.retain = False
+    callback, args = pending.pop()
+    assert callback(*args) is False
+    assert dgs.dbus_service.paths["/Connected"] == 0
+    assert dgs.dbus_service.paths["/Ac/Power"] is None
+    assert dgs.data.voltage is None
+    assert dgs.dbus_service.paths["/Ac/Energy/Forward"] == 23

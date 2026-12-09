@@ -52,7 +52,7 @@ except ImportError:
     sys.exit(1)
 
 
-VERSION = "1.0.3"
+VERSION = "1.0.12"
 
 # Configuration from environment
 MQTT_BROKER = os.getenv("MQTT_BROKER", "localhost")
@@ -63,13 +63,14 @@ MQTT_TOPIC_PREFIX = os.getenv("MQTT_TOPIC_PREFIX", "grid-sensor")
 
 # D-Bus well-known name elements may not start with a digit.
 DBUS_SUFFIX = os.getenv("DBUS_INSTANCE", "42")
-if not re.fullmatch(r"[A-Za-z0-9_]+", DBUS_SUFFIX):
+if not re.fullmatch(r"\w+", DBUS_SUFFIX, flags=re.ASCII):
     raise ValueError("DBUS_INSTANCE must contain only letters, digits, or underscores")
 DBUS_SERVICE_NAME = f"com.victronenergy.grid.esphome_{DBUS_SUFFIX}"
 DEVICE_INSTANCE = int(os.getenv("DEVICE_INSTANCE", "42"))
 CUSTOM_NAME = os.getenv("CUSTOM_NAME", "ESPHome CT Grid Sensor")
 RECONNECT_DELAY = int(os.getenv("RECONNECT_DELAY", "5"))
 MQTT_KEEPALIVE = int(os.getenv("MQTT_KEEPALIVE", "60"))
+POWER_STALE_TIMEOUT = 30
 
 # Logging setup
 logging.basicConfig(
@@ -84,12 +85,13 @@ class GridData:
     """Container for grid sensor data"""
 
     power: float = 0.0  # W
-    voltage: float = 230.0  # V
-    current: float = 0.0  # A
+    # Instantaneous AC readings stay unset until a validated sample arrives.
+    voltage: float | None = None  # V
+    current: float | None = None  # A
     energy_forward: float = 0.0  # kWh
     energy_reverse: float = 0.0  # kWh
-    frequency: float = 50.0  # Hz
-    status: int = 0  # 0=OK, 1=Warning, 2=Error
+    frequency: float | None = None  # Hz
+    status: int = 0  # Zero means OK; one means warning; two means error.
     last_update: float = field(default_factory=time.monotonic)
     connected: bool = False
 
@@ -180,22 +182,34 @@ class DBusGridService:
         self.dbus_service.register()
         logger.info(f"D-Bus service registered: {self.service_name}")
 
-    def update_from_mqtt(self, topic: str, payload: Any) -> None:
+    def update_from_mqtt(
+        self, topic: str, payload: Any, *, received_at: float | None = None, retained: bool = False
+    ) -> None:
         """Accept flat JSON objects, per-topic numbers, and ESPHome state topics.
 
         This runs on the GLib thread. Only a valid power sample refreshes the
-        meter's freshness; availability and energy counters cannot keep old
-        instantaneous power online indefinitely.
+        meter's freshness; availability, energy counters and broker-retained
+        instantaneous readings cannot establish a new measurement.
         """
         payload = normalize_payload(topic, payload)
+        if retained:
+            # Broker replay has no trustworthy measurement time. Keep cumulative
+            # counters and availability, but never replay instantaneous readings.
+            payload = {
+                key: value
+                for key, value in payload.items()
+                if key in ("energy_forward", "energy_reverse", "status")
+            }
         values = {key: value for key, value in payload.items() if key != "status"}
         with self._lock:
             for name, value in values.items():
                 setattr(self.data, name, value)
             if "power" in values:
-                self.data.last_update = time.monotonic()
-                self.data.connected = True
-                self.data.status = 0
+                self.data.last_update = time.monotonic() if received_at is None else received_at
+                self.data.connected = (
+                    0 <= time.monotonic() - self.data.last_update <= POWER_STALE_TIMEOUT
+                )
+                self.data.status = 0 if self.data.connected else 2
             # An online LWT is availability, not a fresh measurement.
             if payload.get("status") == "offline":
                 self.data.connected = False
@@ -220,11 +234,20 @@ class DBusGridService:
             # Power values (positive = import, negative = export)
             self.dbus_service["/Ac/Power"] = self.data.power if self.data.connected else None
             self.dbus_service["/Ac/L1/Power"] = self.data.power if self.data.connected else None
-            self.dbus_service["/Ac/L1/Voltage"] = self.data.voltage if self.data.connected else None
-            self.dbus_service["/Ac/L1/Current"] = self.data.current if self.data.connected else None
+            # Instantaneous voltage/current/frequency: only when connected AND measured.
+            self.dbus_service["/Ac/L1/Voltage"] = (
+                self.data.voltage if self.data.connected and self.data.voltage is not None else None
+            )
+            self.dbus_service["/Ac/L1/Current"] = (
+                self.data.current if self.data.connected and self.data.current is not None else None
+            )
             self.dbus_service["/Ac/Energy/Forward"] = self.data.energy_forward
             self.dbus_service["/Ac/Energy/Reverse"] = self.data.energy_reverse
-            self.dbus_service["/Ac/Frequency"] = self.data.frequency
+            self.dbus_service["/Ac/Frequency"] = (
+                self.data.frequency
+                if self.data.connected and self.data.frequency is not None
+                else None
+            )
 
             # Connection status: 1 on D-Bus = connected
             self.dbus_service["/Connected"] = 1 if self.data.connected else 0
@@ -232,12 +255,15 @@ class DBusGridService:
             self.dbus_service["/ErrorCode"] = 0 if self.data.connected else 1
 
         except Exception as e:
-            logger.error(f"Failed to update D-Bus: {e}")
+            logger.exception("Failed to update D-Bus: %s", e)
 
     def check_connection_timeout(self) -> None:
         """Check if MQTT data is stale and mark disconnected"""
         with self._lock:
-            if time.monotonic() - self.data.last_update > 30 and self.data.connected:
+            if (
+                time.monotonic() - self.data.last_update > POWER_STALE_TIMEOUT
+                and self.data.connected
+            ):
                 logger.warning("MQTT data stale, marking disconnected")
                 self.data.connected = False
                 self.data.status = 2
@@ -300,6 +326,7 @@ class MQTTHandler:
         logger.debug(f"MQTT subscribed: mid={mid}")
 
     def _on_message(self, client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
+        received_at = time.monotonic()
         try:
             topic = msg.topic
             raw = msg.payload.decode()
@@ -311,16 +338,18 @@ class MQTTHandler:
 
             logger.debug(f"MQTT: {topic} = {payload}")
             # Only GLib may access the D-Bus connection.
-            GLib.idle_add(self._apply_message, topic, payload)
+            GLib.idle_add(self._apply_message, topic, payload, received_at, bool(msg.retain))
 
         except json.JSONDecodeError:
             logger.warning("Invalid JSON on %s: %r", msg.topic, msg.payload)
         except Exception as e:
-            logger.error(f"Error processing MQTT message: {e}")
+            logger.exception("Error processing MQTT message: %s", e)
 
-    def _apply_message(self, topic: str, payload: Any) -> bool:
+    def _apply_message(self, topic: str, payload: Any, received_at: float, retained: bool) -> bool:
         try:
-            self.dbus_service.update_from_mqtt(topic, payload)
+            self.dbus_service.update_from_mqtt(
+                topic, payload, received_at=received_at, retained=retained
+            )
         except (TypeError, ValueError) as exc:
             logger.warning("Invalid grid measurement on %s: %s", topic, exc)
         return False
@@ -331,7 +360,7 @@ class MQTTHandler:
             self.client.loop_start()
             return True
         except Exception as e:
-            logger.error(f"MQTT connect error: {e}")
+            logger.exception("MQTT connect error: %s", e)
             return False
 
     def disconnect(self) -> None:
