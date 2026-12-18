@@ -3,7 +3,7 @@ FROM scratch AS apt-ca
 ADD --chmod=0644 --checksum=sha256:796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe \
     https://curl.se/ca/cacert-2026-10-20.pem /cacert.pem
 
-FROM ubuntu:24.04@sha256:71ce974fca8456629225ce15108a7d8907a5a24da3afc1d45936d043dbf0d8eb AS apt-base
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS apt-base
 COPY --chmod=755 scripts/install-container-deps.sh /usr/local/sbin/install-container-deps
 
 FROM apt-base AS builder
