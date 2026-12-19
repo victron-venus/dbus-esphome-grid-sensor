@@ -17,6 +17,10 @@ jobs:
     with:
       gate-name: CI
       python-version: '3.12.13'
+      # `tests/test_firmware_lambdas.py` compiles the firmware lambdas with Clang,
+      # and the private pool's image is measured to carry none, so the ladder hands
+      # this suite to a tier that can compile it instead of failing it there.
+      platform-tools: clang++
       # Exactly what the replaced job installed before running the suite: uv, then
       # the script's own prepared interpreter. It runs unchanged on whichever tier wins.
       setup-command: |
